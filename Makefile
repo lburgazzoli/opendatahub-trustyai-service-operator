@@ -175,6 +175,8 @@ policy-check: kustomize conftest ## Check rendered manifests against all policie
 	done; \
 	exit $$failed
 
+include hack/lint-manifests.mk
+
 ##@ Build
 
 .PHONY: build
