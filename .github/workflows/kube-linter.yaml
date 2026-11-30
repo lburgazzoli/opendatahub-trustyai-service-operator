@@ -22,10 +22,10 @@ jobs:
       contents: read
       security-events: write
     env:
-      # Report-only phase (RHAI-51210): findings are visible in the SARIF
-      # report but do not fail CI until they are triaged. Set to 'true' to
-      # enforce the check set.
-      KUBE_LINTER_FAIL_ON_FINDINGS: 'false'
+      # Enforcement phase (RHAI-51210): selected-check findings fail CI.
+      # A matrix entry can be downgraded to advisory with
+      # `fail-on-findings: false`; operational errors always fail.
+      KUBE_LINTER_FAIL_ON_FINDINGS: "${{ matrix.fail-on-findings || 'true' }}"
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
