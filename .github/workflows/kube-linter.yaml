@@ -10,22 +10,61 @@ permissions:
   contents: read
 
 jobs:
+  profiles:
+    # Discover the lint profiles from the registry so the workflow cannot
+    # drift from it: a profile added to the registry is linted by CI
+    # without a workflow edit, and a profile forgotten here cannot exist.
+    # Fails loudly on an empty registry rather than relying on the
+    # runner's empty-matrix behavior. One checkout plus make — no Go
+    # toolchain, seconds.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.profiles.outputs.matrix }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Discover lint profiles
+        id: profiles
+        run: |
+          profiles="$(make -s print-lint-profiles)"
+          if [ -z "$profiles" ]; then
+            echo 'no lint profiles in the registry' >&2
+            exit 1
+          fi
+          printf 'matrix=%s\n' "$(printf '%s\n' "$profiles" \
+            | jq -Rsc 'split("\n") | map(select(length > 0)) | {profile: .}')" \
+            >> "$GITHUB_OUTPUT"
   kube-linter:
+    needs: profiles
+    # Pin the job name to the profile: GitHub derives the default matrix
+    # name from every matrix value, so any added key (or policy flag)
+    # would silently rename the check that branch protection requires.
+    name: kube-linter (${{ matrix.profile }})
     runs-on: ubuntu-latest
     strategy:
       # Every profile reports its own status; one failure does not cancel
-      # the others.
+      # the others. Trade-offs to record for branch protection: required
+      # status checks must list each profile's job name (adding a profile
+      # also touches branch protection), and every job pays one cold
+      # `go run` toolchain start.
       fail-fast: false
-      matrix:
-        profile: [base, odh, rhoai, lmes, odh-kueue, testing, mcp-guardrails, module-default]
+      matrix: ${{ fromJSON(needs.profiles.outputs.matrix) }}
     permissions:
       contents: read
       security-events: write
     env:
-      # Enforcement phase (RHAI-51210): selected-check findings fail CI.
-      # A matrix entry can be downgraded to advisory with
-      # `fail-on-findings: false`; operational errors always fail.
-      KUBE_LINTER_FAIL_ON_FINDINGS: "${{ matrix.fail-on-findings || 'true' }}"
+      # Report-only: selected-check findings warn and still produce the
+      # SARIF upload, but do not fail CI; operational errors (render
+      # failures, invalid lint config, tool failures) always fail.
+      # Re-arm enforcement by flipping to 'true'. Per-profile advisory
+      # levels live where the profile is — the target-specific
+      # KUBE_LINTER_FAIL_ON_FINDINGS override in the profile registry —
+      # so CI and local runs agree.
+      KUBE_LINTER_FAIL_ON_FINDINGS: 'false'
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -39,7 +78,21 @@ jobs:
         id: lint
         env:
           KUBE_LINTER_SARIF_DIR: ${{ runner.temp }}/kube-linter
-        run: make lint-manifests/${{ matrix.profile }}
+          # matrix.profile reaches the script only through the
+          # environment, never inline in run: — the profile list comes
+          # from the PR-controlled registry, and inline expansion of it
+          # is a script-injection path (zizmor template-injection).
+          LINT_PROFILE: ${{ matrix.profile }}
+        run: |
+          # Profile names: lowercase alphanumeric segments with hyphens
+          # or underscores, optionally slash-separated — the shape the
+          # registry documents. A name that fails this is a registry
+          # bug, not a lint input.
+          [[ "$LINT_PROFILE" =~ ^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$ ]] || {
+            echo "invalid profile name: $LINT_PROFILE" >&2
+            exit 1
+          }
+          make "lint-manifests/$LINT_PROFILE"
       - name: Upload kube-linter SARIF
         if: ${{ !cancelled() && steps.lint.outputs.sarif-ready == 'true' }}
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5

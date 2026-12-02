@@ -7,7 +7,10 @@
 # streams straight into kube-linter's stdin, so rendered manifests never
 # touch disk. Only tool reports (plain-text findings, SARIF, diagnostics)
 # use temporary files, deleted on exit; the SARIF report is kept only in
-# KUBE_LINTER_SARIF_DIR when set, one file per profile.
+# KUBE_LINTER_SARIF_DIR when set, one file per profile (a slash-separated
+# profile name flattens to dashes in the file name). Renderer stderr is
+# never printed — Helm and Kustomize diagnostics can quote chart values —
+# a render failure reports a line count only.
 #
 # The profile registry (hack/lint-manifests.mk) defines one make target per
 # profile and calls this engine; the engine itself never changes when
@@ -40,7 +43,12 @@ command -v jq >/dev/null || die "jq is required"
 profile="$1"
 entry="$2"
 shift 2
-case "$profile" in ''|.*|*[!A-Za-z0-9._-]*) die "invalid lint profile name" ;; esac
+# Same shape the registry documents and the workflow validates: lowercase
+# alphanumeric segments with hyphens or underscores, optionally
+# slash-separated. The strict shape also keeps the flattened SARIF file
+# name inside the output directory — no `..` or absolute reach.
+profile_name_re='^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$'
+[[ "$profile" =~ $profile_name_re ]] || die "invalid lint profile name"
 [ -f "$entry" ] ||
   die "profile $profile entry is not a committed file ($entry); SARIF findings are attributed to the entry file"
 
@@ -60,6 +68,14 @@ trap 'exit 143' TERM
 tool_log() {
   # Prefix tool text and neutralize legacy Actions command syntax.
   sed 's/[[:cntrl:]]/ /g; s/##\[/# #[/g; s/^/kube-linter:   /' "$1"
+}
+
+# Renderer stderr is private evidence: Helm `required` and failed-render
+# messages can quote chart values, so it is never printed — only counted.
+suppressed_summary() { # <label> <file>
+  [ -s "$2" ] || return 0
+  printf 'kube-linter: %s diagnostics suppressed (%s line(s); may contain values)\n' \
+    "$1" "$(wc -l < "$2" | tr -d '[:space:]')"
 }
 
 # Render and lint as one stream. PIPESTATUS keeps the renderer's exit
@@ -85,11 +101,10 @@ if [ "$render_status" -ne 0 ]; then
   if [ "$lint_status" -eq 0 ] ||
     { [ "$render_status" -ne 141 ] && ! grep -q 'signal: broken pipe' "$render_err"; }; then
     printf 'kube-linter: ERROR [%s] render failed (exit %s, %s)\n' "$profile" "$render_status" "$entry"
-    tool_log "$render_err"
+    suppressed_summary renderer "$render_err"
     exit 1
   fi
 fi
-tool_log "$render_err"
 
 if grep -q '^Error: no valid objects found$' "$lint_err"; then
   printf 'kube-linter: ERROR [%s] render produced no objects (%s)\n' "$profile" "$entry"
@@ -123,10 +138,16 @@ if [ ! -s "$text" ] || ! IFS=$'\t' read -r summary operational count < <(jq -ers
 fi
 
 # go run can return 1 for both findings and tool failures. Check stderr
-# against the messages expected from pinned kube-linter v0.8.3.
+# against the messages expected from pinned kube-linter v0.8.3 — and from
+# the go command itself: when a pinned module needs a newer toolchain,
+# GOTOOLCHAIN=auto prints `go: <module> requires go >= <v>; switching to
+# go<v>` to stderr before exec'ing the switch. Informational, not a
+# failure.
 known=true
 if ! awk -v status="$status" -v count="$count" '
-  !NF || /^go: downloading / || /^go: toolchain / || /^Wrote (plain|sarif) output to / { next }
+  !NF || /^go: downloading / || /^go: toolchain / ||
+    /^go: .* requires go >= .*; switching to go/ ||
+    /^Wrote (plain|sarif) output to / { next }
   /^Flag --fail-on-invalid-resource has been deprecated, Use \047schema-validation\047 builtin check or kubeconform template for better schema validation\.$/ { next }
   /^Error: found [0-9]+ lint errors?$/ && status == 1 && $3 == count && count > 0 { next }
   /^exit status 1$/ && status == 1 && count > 0 { next }
@@ -145,7 +166,11 @@ case "$known:$status:$summary:$operational:$count" in
     printf 'kube-linter: %s [%s] %s finding(s) (%s)\n' "$findings_level" "$profile" "$count" "$entry"
     ;;
   *)
+    # The text report can hold the diagnostic that explains the failure
+    # (a failed-to-load-object finding arrives as a text finding with a
+    # failing exit): never exit this branch without it.
     printf 'kube-linter: ERROR [%s] lint could not complete (%s, exit %s)\n' "$profile" "$entry" "$status"
+    tool_log "$text"
     exit 1
     ;;
 esac
@@ -161,16 +186,31 @@ if [ -n "$sarif_dir" ]; then
   # failing the same check would merge into a single alert (and a
   # dismissal would apply to both); the primaryLocationLineHash partial
   # fingerprint — the only key Code Scanning consumes, and one the upload
-  # action never overwrites — is built from the result's own rule ID and
-  # object identity to keep them distinct.
+  # action never overwrites — is built from the result's own rule ID,
+  # object identity, and finding message to keep them distinct: two
+  # results of the same check on one object, such as two privileged
+  # containers in a Deployment, share rule and object and differ only in
+  # the message. The message is the linter's phrasing, not a stable
+  # identifier — a reworded diagnostic in a future linter version
+  # re-fingerprints that check's results and opens fresh alerts. That is
+  # acceptable while the linter is version-pinned, and unavoidable:
+  # same-object results share startLine 1, so the message is the only
+  # per-result material kube-linter provides.
+  # One flat file per profile: a slash-separated name flattens to dashes
+  # so the SARIF directory stays a single level (the workflow uploads the
+  # directory) and no profile name can reach outside it. The Code
+  # Scanning category still uses the real profile name via
+  # automationDetails.id below.
+  sarif_name="${profile//\//-}"
   jq --arg profile "$profile" --arg entry "$entry" '
     def loc($k): [.locations[0].logicalLocations[]? | select(.kind == $k) | .name] | first // "";
     .runs[0].automationDetails.id = "kube-linter/\($profile)/"
     | .runs[0].results |= ((. // []) | map(
         .partialFingerprints.primaryLocationLineHash =
-          ((.ruleId // "") + ":" + (loc("GVK/Kind") + "/" + loc("Object Namespace") + "/" + loc("Object Name")))
+          ((.ruleId // "") + ":" + (loc("GVK/Kind") + "/" + loc("Object Namespace") + "/" + loc("Object Name"))
+            + ":" + ((.message.text // "") | gsub("\\s+"; " ")))
         | .locations |= ((. // []) | map(.physicalLocation.artifactLocation.uri = $entry))))
-  ' "$report" > "$sarif_dir/$profile.sarif" || die "cannot write the SARIF report"
+  ' "$report" > "$sarif_dir/$sarif_name.sarif" || die "cannot write the SARIF report"
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'sarif-ready=true\n' >> "$GITHUB_OUTPUT" || die "cannot publish the SARIF step output"
   fi
